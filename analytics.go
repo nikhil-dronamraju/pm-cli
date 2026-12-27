@@ -1,236 +1,433 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
 )
 
-func (m model) renderAnalyticsList(width int) []string {
-	dates14 := recentDates(14)
-	overall := m.completionCounts(nil)
-	milestones := m.completionSeriesByMilestone()
-	goals := m.completionSeriesByGoal()
-	lines := []string{
-		panelHeading("Analytics", m.activePane == paneList),
-		mutedStyle.Render("Track completed tasks by day, milestone, and goal."),
-		"",
-	}
-	lines = append(lines, m.renderBarChart("By Day · Last 14 Days", overall, dates14, max(8, width-20))...)
-	lines = append(lines, "")
-	lines = append(lines, headerStyle.Render("Summary"))
-	lines = append(lines, fmt.Sprintf("Today: %d", m.completedTodosOn(todayDateString())))
-	lines = append(lines, fmt.Sprintf("Last 7 days: %d", sumCounts(overall, recentDates(7))))
-	lines = append(lines, fmt.Sprintf("All time: %d", m.completedTodoCount()))
-	lines = append(lines, "")
-	lines = append(lines, headerStyle.Render("By Milestone"))
-	if len(milestones) == 0 {
-		lines = append(lines, mutedStyle.Render("No milestone completions yet."))
-	} else {
-		for _, series := range milestones {
-			lines = append(lines, fmt.Sprintf("%s  total %d • 7d %d", trimLabel(series.Label, width-18), series.Total, sumCounts(series.Counts, recentDates(7))))
-		}
-	}
-	lines = append(lines, "")
-	lines = append(lines, headerStyle.Render("By Goal"))
-	if len(goals) == 0 {
-		lines = append(lines, mutedStyle.Render("No goal completions yet."))
-	} else {
-		for _, series := range goals {
-			lines = append(lines, fmt.Sprintf("%s  total %d • 7d %d", trimLabel(series.Label, width-18), series.Total, sumCounts(series.Counts, recentDates(7))))
-		}
-	}
-	return lines
+type analyticsMode int
+
+const (
+	analyticsCalendar analyticsMode = iota
+	analyticsDay
+	analyticsMilestones
+	analyticsTasks
+)
+
+type analyticsScope struct {
+	id         int
+	legacyName string
+	goal       string
 }
 
-func (m model) renderAnalyticsDetail(width int) []string {
-	dates14 := recentDates(14)
-	milestones := m.completionSeriesByMilestone()
-	goals := m.completionSeriesByGoal()
-	lines := []string{
-		headerStyle.Render("Breakdown"),
-		mutedStyle.Render("Sparkline legend: . = 0, : = 1, * = 2-3, # = 4+"),
-		"",
-		headerStyle.Render("By Day"),
-		fmt.Sprintf("Overall    %s  total %d", sparkline(m.completionCounts(nil), dates14), m.completedTodoCount()),
-	}
+var (
+	allMilestones = analyticsScope{}
+	unassigned    = analyticsScope{id: -1}
+)
 
-	lines = append(lines, "")
-	lines = append(lines, headerStyle.Render("By Milestone"))
-	if len(milestones) == 0 {
-		lines = append(lines, mutedStyle.Render("No milestone completions yet."))
-	} else {
-		for _, series := range milestones {
-			lines = append(lines, fmt.Sprintf("%-14s %s  %d", trimLabel(series.Label, 14), sparkline(series.Counts, dates14), series.Total))
-		}
-	}
+type analyticsState struct {
+	date            time.Time
+	scope           analyticsScope
+	mode            analyticsMode
+	offset          int
+	query           textinput.Model
+	choice          int
+	taskFilter      string
+	includeArchived bool
 
-	lines = append(lines, "")
-	lines = append(lines, headerStyle.Render("By Goal"))
-	if len(goals) == 0 {
-		lines = append(lines, mutedStyle.Render("No goal completions yet."))
-	} else {
-		for _, series := range goals {
-			lines = append(lines, fmt.Sprintf("%-14s %s  %d", trimLabel(series.Label, 14), sparkline(series.Counts, dates14), series.Total))
-		}
-	}
-
-	if m.completedTodoCount() == 0 {
-		lines = append(lines, "", mutedStyle.Render("No completed tasks yet. Press c on a todo to start tracking daily completion."))
-	}
-	return lines
+	backScreen  screenState
+	backPane    pane
+	backSidebar int
+	backList    int
+	backDetail  int
 }
 
-func (m model) completionSeriesByMilestone() []analyticsSeries {
-	grouped := map[string]map[string]int{}
-	for _, item := range m.data.Todos {
-		if !todoIsCompleted(item) || item.CompletedAt == "" {
+type dailyCompletion struct {
+	scope     analyticsScope
+	milestone string
+	goal      string
+	name      string
+}
+
+type scopeActivity struct {
+	label       string
+	days        map[int][]dailyCompletion
+	total       int
+	latest      time.Time
+	dailyCounts map[time.Time]int
+}
+
+func monthStart(date time.Time) time.Time {
+	return time.Date(date.Year(), date.Month(), 1, 0, 0, 0, 0, date.Location())
+}
+
+func daysInMonth(date time.Time) int {
+	return monthStart(date).AddDate(0, 1, -1).Day()
+}
+
+func (m model) analyticsMonth(date time.Time) map[analyticsScope]*scopeActivity {
+	includeArchived := m.analytics.includeArchived
+	month := map[analyticsScope]*scopeActivity{}
+	addScope := func(scope analyticsScope, label string) *scopeActivity {
+		if month[scope] == nil {
+			month[scope] = &scopeActivity{label: label, days: map[int][]dailyCompletion{}}
+		}
+		return month[scope]
+	}
+	overallLabel := "Active milestones & goals"
+	if includeArchived {
+		overallLabel = "All milestones & goals"
+	}
+	overall := addScope(allMilestones, overallLabel)
+	idsByName := map[string][]int{}
+	activeMilestones := map[int]bool{}
+	for _, item := range m.data.Milestones {
+		idsByName[item.Name] = append(idsByName[item.Name], item.ID)
+		activeMilestones[item.ID] = !item.Completed
+	}
+	for _, item := range m.data.Milestones {
+		if item.Completed && !includeArchived {
 			continue
 		}
-		label, _ := m.todoArchiveContext(item)
-		if label == "" {
+		label := item.Name
+		if len(idsByName[item.Name]) > 1 {
+			label = fmt.Sprintf("%s (#%d)", item.Name, item.ID)
+		}
+		if item.Completed {
+			label += " (completed)"
+		}
+		addScope(analyticsScope{id: item.ID}, label)
+	}
+
+	type goalActivity struct {
+		scope  analyticsScope
+		active bool
+	}
+	goalsByID := map[int]goalActivity{}
+	activeGoalPaths := map[analyticsScope]bool{}
+	for _, item := range m.data.Goals {
+		milestoneScope := analyticsScope{id: item.MilestoneID}
+		path := m.goalPath(item)
+		active, milestoneExists := activeMilestones[item.MilestoneID]
+		if milestoneExists {
+			path = path[1:]
+		} else if item.MilestoneID == 0 {
+			milestoneScope = unassigned
+			active = true
+		}
+		for parent := &item; active && parent != nil; parent = m.findGoal(parent.ParentGoalID) {
+			active = !parent.Completed
+		}
+		scope := milestoneScope
+		scope.goal = strings.Join(path, " / ")
+		goalsByID[item.ID] = goalActivity{scope: scope, active: active}
+		activeGoalPaths[scope] = activeGoalPaths[scope] || active
+		if !active && !includeArchived {
 			continue
 		}
-		if grouped[label] == nil {
-			grouped[label] = map[string]int{}
+		activity := month[milestoneScope]
+		if milestoneScope == unassigned {
+			activity = addScope(unassigned, "Unassigned")
 		}
-		grouped[label][item.CompletedAt]++
+		if activity != nil {
+			addScope(scope, activity.label+" / "+scope.goal)
+		}
 	}
-	series := make([]analyticsSeries, 0, len(grouped))
-	for label, counts := range grouped {
-		series = append(series, analyticsSeries{Label: label, Counts: counts, Total: totalCounts(counts)})
-	}
-	slices.SortFunc(series, func(a, b analyticsSeries) int { return strings.Compare(a.Label, b.Label) })
-	return series
-}
 
-func (m model) completionSeriesByGoal() []analyticsSeries {
-	grouped := map[string]map[string]int{}
-	for _, item := range m.data.Todos {
-		if !todoIsCompleted(item) || item.CompletedAt == "" || item.ArchiveGoalPath == "" {
+	taskFilter := strings.ToLower(m.analytics.taskFilter)
+	seen := map[completionKey]bool{}
+	for _, event := range m.data.CompletionEvents {
+		day, err := time.ParseInLocation(time.DateOnly, event.Date, date.Location())
+		key := completionKey{event.TodoID, event.Date}
+		if err != nil || seen[key] {
 			continue
 		}
-		if grouped[item.ArchiveGoalPath] == nil {
-			grouped[item.ArchiveGoalPath] = map[string]int{}
+		seen[key] = true
+		scope := analyticsScope{id: event.MilestoneID}
+		label := event.Milestone
+		if scope.id == 0 {
+			if ids := idsByName[label]; label != "" && len(ids) == 1 {
+				scope.id = ids[0]
+			} else if label != "" {
+				scope.legacyName = label
+			} else {
+				scope, label = unassigned, "Unassigned"
+			}
+		} else if label == "" {
+			label = fmt.Sprintf("Milestone #%d", scope.id)
 		}
-		grouped[item.ArchiveGoalPath][item.CompletedAt]++
+		if !includeArchived && scope != unassigned && !activeMilestones[scope.id] {
+			continue
+		}
+		goal := strings.TrimPrefix(event.GoalPath, event.Milestone+" / ")
+		if event.GoalID != 0 {
+			currentGoal := goalsByID[event.GoalID]
+			if !includeArchived && !currentGoal.active {
+				continue
+			}
+			currentMilestone := currentGoal.scope
+			currentMilestone.goal = ""
+			if currentGoal.scope.goal != "" && currentMilestone == scope {
+				goal = currentGoal.scope.goal
+			}
+		} else if goal != "" && !includeArchived {
+			atGoal := scope
+			atGoal.goal = goal
+			if !activeGoalPaths[atGoal] {
+				continue
+			}
+		}
+		if scope != unassigned {
+			label += " (archived)"
+		}
+		activity := addScope(scope, label)
+		summaries := []*scopeActivity{overall, activity}
+		for path := goal; path != ""; {
+			atGoal := scope
+			atGoal.goal = path
+			if includeArchived || activeGoalPaths[atGoal] {
+				summaries = append(summaries, addScope(atGoal, activity.label+" / "+path))
+			}
+			last := strings.LastIndex(path, " / ")
+			if last < 0 {
+				break
+			}
+			path = path[:last]
+		}
+		inMonth := day.Year() == date.Year() && day.Month() == date.Month()
+		entry := dailyCompletion{
+			scope:     scope,
+			milestone: activity.label,
+			goal:      goal,
+			name:      event.TodoName,
+		}
+		if entry.name == "" {
+			entry.name = fmt.Sprintf("Task #%d", event.TodoID)
+		}
+		if !strings.Contains(strings.ToLower(entry.name), taskFilter) {
+			continue
+		}
+		if scope.id > 0 {
+			if activity.dailyCounts == nil {
+				activity.dailyCounts = map[time.Time]int{}
+			}
+			activity.dailyCounts[day]++
+		}
+		for _, summary := range summaries {
+			if day.After(summary.latest) {
+				summary.latest = day
+			}
+			if inMonth {
+				summary.days[day.Day()] = append(summary.days[day.Day()], entry)
+				summary.total++
+			}
+		}
 	}
-	series := make([]analyticsSeries, 0, len(grouped))
-	for label, counts := range grouped {
-		series = append(series, analyticsSeries{Label: label, Counts: counts, Total: totalCounts(counts)})
-	}
-	slices.SortFunc(series, func(a, b analyticsSeries) int { return strings.Compare(a.Label, b.Label) })
-	return series
+	return month
 }
 
-func (m model) orderedGoals() []goal {
-	goals := append([]goal(nil), m.data.Goals...)
-	slices.SortFunc(goals, func(a, b goal) int {
-		pathA := strings.Join(m.goalPath(a), " / ")
-		pathB := strings.Join(m.goalPath(b), " / ")
+func (m model) analyticsChoices(month map[analyticsScope]*scopeActivity, query string) []analyticsScope {
+	query = strings.ToLower(strings.TrimSpace(query))
+	choices := []analyticsScope{}
+	for scope, activity := range month {
+		if strings.Contains(strings.ToLower(activity.label), query) {
+			choices = append(choices, scope)
+		}
+	}
+	slices.SortFunc(choices, func(a, b analyticsScope) int {
 		switch {
-		case pathA < pathB:
+		case a == b:
+			return 0
+		case a == allMilestones:
 			return -1
-		case pathA > pathB:
+		case b == allMilestones:
 			return 1
-		default:
-			return compareOrder(a.Order, b.Order, a.ID, b.ID)
 		}
+		if c := cmp.Compare(strings.ToLower(month[a].label), strings.ToLower(month[b].label)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.id, b.id); c != 0 {
+			return c
+		}
+		return cmp.Or(cmp.Compare(a.legacyName, b.legacyName), cmp.Compare(a.goal, b.goal))
 	})
-	return goals
+	return choices
 }
 
-func (m model) completionCounts(filter func(todo) bool) map[string]int {
-	counts := map[string]int{}
-	for _, item := range m.data.Todos {
-		if !todoIsCompleted(item) || item.CompletedAt == "" {
-			continue
+func (m *model) openAnalytics(now time.Time) {
+	m.analytics = analyticsState{
+		date:        now,
+		backScreen:  m.screen,
+		backPane:    m.activePane,
+		backSidebar: m.sidebarIdx,
+		backList:    m.listIdx,
+		backDetail:  m.detailScroll,
+	}
+	m.setScreen(screenState{kind: screenAnalytics}, false)
+}
+
+func (m *model) closeAnalytics() {
+	back := m.analytics
+	m.setScreen(back.backScreen, false)
+	m.activePane, m.sidebarIdx = back.backPane, back.backSidebar
+	m.listIdx, m.detailScroll = back.backList, back.backDetail
+}
+
+func (m model) updateAnalytics(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.analytics.mode == analyticsMilestones {
+		return m.updateAnalyticsPicker(msg)
+	}
+	if m.analytics.mode == analyticsTasks {
+		return m.updateAnalyticsTaskFilter(msg)
+	}
+	switch msg.String() {
+	case "a", "A", "C", "q", "Q", "ctrl+c", "p", "P", " ", "r", "R", "n", "N", "z", "Z", "ctrl+z":
+		return m.updateBrowse(msg)
+	}
+	if m.analytics.mode == analyticsDay {
+		m.updateAnalyticsDay(msg.String())
+		return m, nil
+	}
+
+	state := &m.analytics
+	switch msg.String() {
+	case "esc", "y", "Y":
+		m.closeAnalytics()
+	case "left", "h":
+		state.date = state.date.AddDate(0, 0, -1)
+	case "right", "l":
+		state.date = state.date.AddDate(0, 0, 1)
+	case "up", "k":
+		state.date = state.date.AddDate(0, 0, -7)
+	case "down", "j":
+		state.date = state.date.AddDate(0, 0, 7)
+	case "[", "]":
+		delta := 1
+		if msg.String() == "[" {
+			delta = -1
 		}
-		if filter != nil && !filter(item) {
-			continue
+		target := monthStart(state.date).AddDate(0, delta, 0)
+		state.date = target.AddDate(0, 0, min(state.date.Day(), daysInMonth(target))-1)
+	case "t":
+		state.date = time.Now()
+	case "f":
+		if item := m.analyticsMilestone(); item.ID != 0 && !item.Completed {
+			m.startForm(formMilestoneTarget, item.ID)
+			return m, textinput.Blink
 		}
-		counts[item.CompletedAt]++
-	}
-	return counts
-}
-
-func (m model) renderBarChart(title string, counts map[string]int, dates []string, width int) []string {
-	lines := []string{headerStyle.Render(title)}
-	maxCount := 0
-	for _, date := range dates {
-		if counts[date] > maxCount {
-			maxCount = counts[date]
+	case "i", "I":
+		state.includeArchived = !state.includeArchived
+		if !state.includeArchived && m.analyticsMonth(state.date)[state.scope] == nil {
+			state.scope = allMilestones
 		}
-	}
-	if maxCount == 0 {
-		lines = append(lines, mutedStyle.Render("No completions recorded in this window."))
-		return lines
-	}
-	for _, date := range dates {
-		count := counts[date]
-		barLen := 0
-		if count > 0 {
-			barLen = max(1, count*width/maxCount)
+	case "end":
+		activity := m.analyticsMonth(state.date)[state.scope]
+		if activity != nil && !activity.latest.IsZero() {
+			state.date = activity.latest
 		}
-		lines = append(lines, fmt.Sprintf("%s | %-*s %d", shortDate(date), width, strings.Repeat("#", barLen), count))
+	case "enter":
+		state.mode, state.offset = analyticsDay, 0
+	case "m", "M", "tab":
+		state.mode = analyticsMilestones
+		state.query = newThemedTextInput()
+		state.query.Placeholder = "Search milestones and goals"
+		state.query.Prompt = "/ "
+		state.choice = max(0, slices.Index(m.analyticsChoices(m.analyticsMonth(state.date), ""), state.scope))
+		return m, state.query.Focus()
+	case "/":
+		state.mode = analyticsTasks
+		state.query = newThemedTextInput()
+		state.query.Prompt = "/ "
+		state.query.Placeholder = "Type a task name"
+		state.query.SetValue(state.taskFilter)
+		return m, state.query.Focus()
 	}
-	return lines
+	return m, nil
 }
 
-func recentDates(days int) []string {
-	result := make([]string, 0, days)
-	today := time.Now()
-	for i := days - 1; i >= 0; i-- {
-		result = append(result, today.AddDate(0, 0, -i).Format(time.DateOnly))
+func (m model) updateAnalyticsTaskFilter(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	state := &m.analytics
+	switch msg.String() {
+	case "ctrl+c":
+		return m.updateBrowse(msg)
+	case "esc":
+		state.mode = analyticsCalendar
+	case "enter":
+		state.taskFilter = strings.TrimSpace(state.query.Value())
+		state.mode = analyticsCalendar
+	default:
+		var cmd tea.Cmd
+		state.query, cmd = state.query.Update(msg)
+		return m, cmd
 	}
-	return result
+	return m, nil
 }
 
-func sparkline(counts map[string]int, dates []string) string {
-	var builder strings.Builder
-	for _, date := range dates {
-		switch value := counts[date]; {
-		case value == 0:
-			builder.WriteByte('.')
-		case value == 1:
-			builder.WriteByte(':')
-		case value <= 3:
-			builder.WriteByte('*')
-		default:
-			builder.WriteByte('#')
+func (m model) updateAnalyticsPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	state := &m.analytics
+	switch msg.String() {
+	case "ctrl+c":
+		return m.updateBrowse(msg)
+	case "esc":
+		state.mode = analyticsCalendar
+	case "up", "down", "pgup", "pgdown", "enter":
+		choices := m.analyticsChoices(m.analyticsMonth(state.date), state.query.Value())
+		delta := map[string]int{"up": -1, "down": 1, "pgup": -8, "pgdown": 8}
+		state.choice = clampInt(state.choice+delta[msg.String()], 0, len(choices)-1)
+		if msg.String() == "enter" && len(choices) > 0 {
+			state.scope, state.mode = choices[state.choice], analyticsCalendar
 		}
+	default:
+		before := state.query.Value()
+		var cmd tea.Cmd
+		state.query, cmd = state.query.Update(msg)
+		if before != state.query.Value() {
+			state.choice = 0
+		}
+		return m, cmd
 	}
-	return builder.String()
+	return m, nil
 }
 
-func sumCounts(counts map[string]int, dates []string) int {
-	total := 0
-	for _, date := range dates {
-		total += counts[date]
+func (m *model) updateAnalyticsDay(key string) {
+	state := &m.analytics
+	switch key {
+	case "esc", "enter", "y", "Y", "backspace":
+		state.mode = analyticsCalendar
+		return
+	case "left", "h", "right", "l":
+		delta := 1
+		if key == "left" || key == "h" {
+			delta = -1
+		}
+		state.date = state.date.AddDate(0, 0, delta)
+		state.offset = 0
+		return
 	}
-	return total
-}
-
-func totalCounts(counts map[string]int) int {
-	total := 0
-	for _, count := range counts {
-		total += count
+	width, height, _ := m.analyticsDimensions()
+	activity := m.analyticsMonth(state.date)[state.scope]
+	bodyHeight := m.analyticsDayBodyHeight(height)
+	limit := maxScrollOffset(len(m.analyticsDayLines(width, activity)), bodyHeight)
+	state.offset = clampInt(state.offset, 0, limit)
+	switch key {
+	case "up", "k":
+		state.offset--
+	case "down", "j":
+		state.offset++
+	case "pgup":
+		state.offset -= max(1, bodyHeight-1)
+	case "pgdown":
+		state.offset += max(1, bodyHeight-1)
+	case "g", "home":
+		state.offset = 0
+	case "G", "end":
+		state.offset = limit
 	}
-	return total
-}
-
-func shortDate(date string) string {
-	parsed, err := time.Parse(time.DateOnly, date)
-	if err != nil {
-		return date
-	}
-	return parsed.Format("01-02")
-}
-
-func trimLabel(label string, width int) string {
-	if width <= 3 || len(label) <= width {
-		return label
-	}
-	return label[:width-3] + "..."
+	state.offset = clampInt(state.offset, 0, limit)
 }

@@ -27,6 +27,7 @@ type milestone struct {
 	Order       int    `json:"order"`
 	Completed   bool   `json:"completed"`
 	CompletedAt string `json:"completed_at"`
+	DailyTarget int    `json:"daily_target,omitempty"`
 }
 
 type goal struct {
@@ -61,11 +62,25 @@ type todo struct {
 	ArchiveGoalPath  string `json:"archive_goal_path,omitempty"`
 }
 
+// completionEvent records a unit of progress on the day it happened. Keeping
+// this history separate from todo.CompletedAt lets the calendar show progress
+// even after a task is reopened or moved.
+type completionEvent struct {
+	TodoID      int    `json:"todo_id"`
+	TodoName    string `json:"todo_name,omitempty"`
+	MilestoneID int    `json:"milestone_id"`
+	Milestone   string `json:"milestone,omitempty"`
+	GoalID      int    `json:"goal_id,omitempty"`
+	GoalPath    string `json:"goal_path,omitempty"`
+	Date        string `json:"date"`
+}
+
 type plannerData struct {
-	NextID     int         `json:"next_id"`
-	Milestones []milestone `json:"milestones"`
-	Goals      []goal      `json:"goals"`
-	Todos      []todo      `json:"todos"`
+	NextID           int               `json:"next_id"`
+	Milestones       []milestone       `json:"milestones"`
+	Goals            []goal            `json:"goals"`
+	Todos            []todo            `json:"todos"`
+	CompletionEvents []completionEvent `json:"completion_events,omitempty"`
 }
 
 type pane int
@@ -115,6 +130,7 @@ const (
 	formEditMilestone
 	formEditGoal
 	formEditTodo
+	formMilestoneTarget
 )
 
 type formState struct {
@@ -196,8 +212,8 @@ type model struct {
 
 	sidebarIdx   int
 	listIdx      int
-	listScroll   int
 	detailScroll int
+	analytics    analyticsState
 
 	form   formState
 	search searchState
@@ -216,22 +232,9 @@ type undoState struct {
 	screenBack   []screenState
 	sidebarIdx   int
 	listIdx      int
-	listScroll   int
 	detailScroll int
 	activePane   pane
-}
-
-type analyticsSeries struct {
-	Label  string
-	Counts map[string]int
-	Total  int
-}
-
-type analyticsGroup struct {
-	Label  string
-	Counts map[string]int
-	Total  int
-	Goals  []analyticsSeries
+	analytics    analyticsState
 }
 
 var (

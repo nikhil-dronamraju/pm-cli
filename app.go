@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -64,6 +65,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.form.mode != formNone {
 			return m.updateForm(msg)
 		}
+		if m.screen.kind == screenAnalytics {
+			return m.updateAnalytics(msg)
+		}
 		return m.updateBrowse(msg)
 	}
 	return m, nil
@@ -96,8 +100,17 @@ func (m model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.status = successStyle.Render("Archive ready.")
 		return m, nil
 	case "y", "Y":
-		m.setScreen(screenState{kind: screenAnalytics}, false)
-		m.status = successStyle.Render("Analytics ready.")
+		item := m.browsingMilestone()
+		m.openAnalytics(time.Now())
+		if msg.String() == "y" && item.ID != 0 && !item.Completed {
+			m.analytics.scope = analyticsScope{id: item.ID}
+		}
+		return m, nil
+	case "f":
+		if item := m.browsingMilestone(); item.ID != 0 && !item.Completed {
+			m.startForm(formMilestoneTarget, item.ID)
+			return m, textinput.Blink
+		}
 		return m, nil
 	case "/":
 		m.startSearch(searchJump, focusItem{})
@@ -122,8 +135,6 @@ func (m model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.applySidebarSelection()
 		} else if m.activePane == paneDetail {
 			m.detailScroll = 0
-		} else if m.screen.kind == screenAnalytics {
-			m.listScroll = 0
 		} else {
 			m.listIdx = 0
 			m.detailScroll = 0
@@ -138,8 +149,6 @@ func (m model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		} else if m.activePane == paneDetail {
 			m.detailScroll = m.maxDetailScroll()
-		} else if m.screen.kind == screenAnalytics {
-			m.listScroll = m.maxListScroll()
 		} else {
 			items := m.visibleItems()
 			if len(items) > 0 {
@@ -156,8 +165,6 @@ func (m model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		} else if m.activePane == paneDetail {
 			m.scrollDetail(-1)
-		} else if m.screen.kind == screenAnalytics {
-			m.scrollList(-1)
 		} else if m.listIdx > 0 {
 			m.listIdx--
 			m.detailScroll = 0
@@ -172,8 +179,6 @@ func (m model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		} else if m.activePane == paneDetail {
 			m.scrollDetail(1)
-		} else if m.screen.kind == screenAnalytics {
-			m.scrollList(1)
 		} else if m.listIdx < len(m.visibleItems())-1 {
 			m.listIdx++
 			m.detailScroll = 0
@@ -181,6 +186,11 @@ func (m model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "enter", "right", "l", "L":
 		if m.activePane == paneSidebar {
+			entries := m.sidebarEntries()
+			if m.sidebarIdx < len(entries) && entries[m.sidebarIdx].screen.kind == screenAnalytics {
+				m.openAnalytics(time.Now())
+				return m, nil
+			}
 			m.activePane = paneList
 			return m, nil
 		}
@@ -398,6 +408,11 @@ func (m model) updateForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if err := m.save(); err != nil {
+			if m.form.mode == formMilestoneTarget {
+				last := len(m.undo) - 1
+				m.data = m.undo[last].data
+				m.undo = m.undo[:last]
+			}
 			m.status = fmt.Sprintf("save failed: %v", err)
 			return m, nil
 		}
@@ -493,6 +508,10 @@ func (m *model) startForm(mode formMode, target int) {
 		inputs[0].Placeholder = "Milestone name"
 	case formAddGoal:
 		inputs[0].Placeholder = "Goal name"
+	case formMilestoneTarget:
+		inputs[0].Width = 20
+		inputs[0].Placeholder = "New target"
+		m.status = ""
 	case formEditMilestone:
 		item := m.mustMilestone(target)
 		inputs[0].SetValue(item.Name)

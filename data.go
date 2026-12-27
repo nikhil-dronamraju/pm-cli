@@ -12,6 +12,7 @@ import (
 func (m *model) normalize() {
 	m.syncGoalMilestones()
 	m.ensureTodoArchiveContexts()
+	m.ensureCompletionEvents()
 	m.ensureOrdering()
 	entries := m.sidebarEntries()
 	if len(entries) == 0 {
@@ -54,6 +55,7 @@ func (m *model) normalize() {
 
 func (m *model) save() error {
 	m.syncGoalMilestones()
+	m.ensureCompletionEvents()
 	for i := range m.data.Milestones {
 		normalizeMilestone(&m.data.Milestones[i])
 	}
@@ -96,6 +98,89 @@ func loadData(path string) (plannerData, error) {
 		normalizeTodo(&data.Todos[i])
 	}
 	return data, nil
+}
+
+type completionKey struct {
+	todoID int
+	date   string
+}
+
+func (event *completionEvent) UnmarshalJSON(payload []byte) error {
+	type eventJSON completionEvent
+	decoded := struct {
+		*eventJSON
+		MilestoneID       *int `json:"milestone_id"`
+		LegacyMilestoneID *int `json:"MilestoneID"`
+	}{eventJSON: (*eventJSON)(event)}
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		return err
+	}
+	// The original completion log wrote the Go field name to JSON.
+	if decoded.MilestoneID != nil {
+		event.MilestoneID = *decoded.MilestoneID
+	} else if decoded.LegacyMilestoneID != nil {
+		event.MilestoneID = *decoded.LegacyMilestoneID
+	}
+	return nil
+}
+
+// Keep older archives and completion logs readable by the day drilldown.
+func (m *model) ensureCompletionEvents() {
+	todos := make(map[int]todo, len(m.data.Todos))
+	for _, item := range m.data.Todos {
+		todos[item.ID] = item
+	}
+	seen := make(map[completionKey]bool, len(m.data.CompletionEvents))
+	for i := range m.data.CompletionEvents {
+		event := &m.data.CompletionEvents[i]
+		item := todos[event.TodoID]
+		if event.TodoName == "" {
+			event.TodoName = item.Name
+		}
+		if event.GoalID == 0 && event.GoalPath != "" && item.GoalID != 0 {
+			if parent := m.findGoal(item.GoalID); parent != nil && (event.MilestoneID == 0 || event.MilestoneID == parent.MilestoneID) {
+				_, path := m.todoArchiveContext(item)
+				if path == event.GoalPath {
+					event.GoalID = item.GoalID
+				}
+			}
+		}
+		seen[completionKey{event.TodoID, event.Date}] = true
+	}
+	for _, item := range m.data.Todos {
+		if !todoIsCompleted(item) || item.CompletedAt == "" {
+			continue
+		}
+		key := completionKey{item.ID, item.CompletedAt}
+		if seen[key] {
+			continue
+		}
+		m.data.CompletionEvents = append(m.data.CompletionEvents, m.completionEventFor(item))
+		seen[key] = true
+	}
+}
+
+func (m model) completionEventFor(item todo) completionEvent {
+	milestoneName, goalPath := m.todoArchiveContext(item)
+	milestoneID := item.MilestoneID
+	goalID := 0
+	if parent := m.findGoal(item.GoalID); parent != nil {
+		milestoneID = parent.MilestoneID
+		goalID = parent.ID
+	}
+	if item.ArchiveMilestone != "" || item.ArchiveGoalPath != "" {
+		if item.ArchiveMilestone != milestoneName {
+			milestoneID = 0
+		}
+		if item.ArchiveGoalPath != goalPath {
+			goalID = 0
+		}
+		milestoneName, goalPath = item.ArchiveMilestone, item.ArchiveGoalPath
+	}
+	return completionEvent{
+		TodoID: item.ID, TodoName: item.Name, MilestoneID: milestoneID,
+		Milestone: milestoneName, GoalID: goalID, GoalPath: goalPath, Date: item.CompletedAt,
+	}
 }
 
 func (m *model) syncGoalMilestones() {
@@ -195,7 +280,7 @@ func (m model) sidebarEntries() []sidebarEntry {
 	entries := []sidebarEntry{
 		{label: "Active Tasks", meta: fmt.Sprintf("%d open • %d in progress", m.openTodoCount(), m.inProgressTodoCount()), screen: screenState{kind: screenAll}},
 		{label: "Archive", meta: fmt.Sprintf("%d completed", len(m.completedTodos())), screen: screenState{kind: screenCompleted}},
-		{label: "Analytics", meta: fmt.Sprintf("%d done today", m.completedTodosOn(todayDateString())), screen: screenState{kind: screenAnalytics}},
+		{label: "Analytics", meta: "enter or y to open", screen: screenState{kind: screenAnalytics}},
 	}
 	for _, milestone := range m.data.Milestones {
 		label := milestone.Name
@@ -332,8 +417,6 @@ func (m model) contextHint() string {
 		return "+ add task • / jump/create • t in progress • c complete • m move • v grab • e edit • x delete • i/u priority • S sort • C archive • n timer"
 	case screenCompleted:
 		return "c reopen • m move • e edit • x delete • / jump • y analytics • q quit"
-	case screenAnalytics:
-		return "Scroll analytics with j/k or arrows."
 	case screenMilestone:
 		return "s add goal • + add task • t in progress • c complete milestone/goal/task • enter open goal • m move • v grab • e edit • x delete • i/u priority • S sort • C archive"
 	case screenGoal:
@@ -474,10 +557,11 @@ func (m model) completedTodos() []todo {
 
 func clonePlannerData(data plannerData) plannerData {
 	cloned := plannerData{
-		NextID:     data.NextID,
-		Milestones: append([]milestone(nil), data.Milestones...),
-		Goals:      append([]goal(nil), data.Goals...),
-		Todos:      append([]todo(nil), data.Todos...),
+		NextID:           data.NextID,
+		Milestones:       append([]milestone(nil), data.Milestones...),
+		Goals:            append([]goal(nil), data.Goals...),
+		Todos:            append([]todo(nil), data.Todos...),
+		CompletionEvents: append([]completionEvent(nil), data.CompletionEvents...),
 	}
 	return cloned
 }
@@ -489,9 +573,9 @@ func (m *model) pushUndoState() {
 		screenBack:   append([]screenState(nil), m.screenBack...),
 		sidebarIdx:   m.sidebarIdx,
 		listIdx:      m.listIdx,
-		listScroll:   m.listScroll,
 		detailScroll: m.detailScroll,
 		activePane:   m.activePane,
+		analytics:    m.analytics,
 	})
 }
 
@@ -506,9 +590,9 @@ func (m *model) undoLastChange() error {
 	m.screenBack = append([]screenState(nil), last.screenBack...)
 	m.sidebarIdx = last.sidebarIdx
 	m.listIdx = last.listIdx
-	m.listScroll = last.listScroll
 	m.detailScroll = last.detailScroll
 	m.activePane = last.activePane
+	m.analytics = last.analytics
 	m.normalize()
 	m.status = successStyle.Render("Undid last change.")
 	return m.save()
@@ -742,16 +826,6 @@ func (m model) completedTodoCount() int {
 	count := 0
 	for _, item := range m.data.Todos {
 		if todoIsCompleted(item) {
-			count++
-		}
-	}
-	return count
-}
-
-func (m model) completedTodosOn(date string) int {
-	count := 0
-	for _, item := range m.data.Todos {
-		if todoIsCompleted(item) && item.CompletedAt == date {
 			count++
 		}
 	}

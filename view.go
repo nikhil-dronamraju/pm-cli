@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -18,6 +19,14 @@ type bodyLayout struct {
 func (m model) View() string {
 	if m.quitting {
 		return ""
+	}
+
+	if m.form.mode == formMilestoneTarget {
+		return m.renderMilestoneTarget()
+	}
+
+	if m.screen.kind == screenAnalytics {
+		return m.renderAnalytics()
 	}
 
 	header := m.renderHeader()
@@ -101,11 +110,6 @@ func (m model) renderSidebar(width, height int) string {
 
 func (m model) renderList(width, height int) string {
 	active := m.activePane == paneList
-	if m.screen.kind == screenAnalytics {
-		lines := flattenChunks(m.renderAnalyticsList(width))
-		visible := viewportLines(lines, m.listScroll, -1, paneContentHeight(height), width)
-		return renderPane(active, width, height, visible)
-	}
 
 	lines := []string{panelHeading(m.screenTitle(), active)}
 	if subtitle := m.screenSubtitle(); subtitle != "" {
@@ -162,10 +166,19 @@ func (m model) renderDetail(width, height int) string {
 }
 
 func (m model) detailContentLines(width int) []string {
-	if m.screen.kind == screenAnalytics {
-		return flattenChunks(m.renderAnalyticsDetail(width))
+	var lines []string
+	if item := m.browsingMilestone(); item.ID != 0 && !item.Completed {
+		now := time.Now()
+		// The planner widget reflects the default active view, independent of calendar filters.
+		m.analytics = analyticsState{}
+		target := item.completionTarget()
+		streak := m.analyticsMonth(now)[analyticsScope{id: item.ID}].streak(now, target)
+		lines = append(lines,
+			headerStyle.Render(fmt.Sprintf("Today %d/%d · %dd streak", streak.today, target, streak.current)),
+			mutedStyle.Render("y progress   f target"),
+		)
 	}
-	lines := []string{sectionStyle.Render("Details")}
+	lines = append(lines, sectionStyle.Render("Details"))
 	if item, ok := m.selectedItem(); ok {
 		lines = append(lines, m.renderSelectionDetail(item)...)
 	} else if m.screen.kind == screenMilestone {
@@ -302,7 +315,9 @@ func (m model) renderHelp() string {
 		"c toggle milestone, goal, or task completion and stamp today",
 		"a or A open Active Tasks",
 		"C open Archive",
-		"y/Y open Analytics",
+		"y open milestone progress when browsing one",
+		"Y open all Analytics",
+		"f edit the milestone's daily task target",
 		"s add goal in milestone or goal views",
 		"M add milestone",
 		"e edit selected item",
@@ -515,21 +530,8 @@ func clampInt(value, low, high int) int {
 	return min(max(value, low), high)
 }
 
-func (m *model) scrollList(delta int) {
-	m.listScroll = clampInt(m.listScroll+delta, 0, m.maxListScroll())
-}
-
 func (m *model) scrollDetail(delta int) {
 	m.detailScroll = clampInt(m.detailScroll+delta, 0, m.maxDetailScroll())
-}
-
-func (m model) maxListScroll() int {
-	if m.screen.kind != screenAnalytics {
-		return 0
-	}
-	layout := m.bodyLayout(m.renderHeader(), m.renderStatus(), nil)
-	lines := flattenChunks(m.renderAnalyticsList(layout.listWidth))
-	return maxScrollOffset(len(lines), paneContentHeight(layout.height))
 }
 
 func (m model) maxDetailScroll() int {

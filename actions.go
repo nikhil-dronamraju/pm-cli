@@ -4,11 +4,25 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
 func (m *model) submitForm() error {
 	name := strings.TrimSpace(m.form.inputs[0].Value())
+	if m.form.mode == formMilestoneTarget {
+		target, err := strconv.Atoi(name)
+		if err != nil || target < 1 {
+			return fmt.Errorf("enter a positive whole number")
+		}
+		item := m.mustMilestonePtr(m.form.target)
+		if item == nil || item.Completed {
+			return fmt.Errorf("choose an active milestone")
+		}
+		item.DailyTarget = target
+		m.status = successStyle.Render(fmt.Sprintf("Daily target set to %s.", analyticsCount(target, "task")))
+		return nil
+	}
 	if name == "" {
 		return fmt.Errorf("name cannot be empty")
 	}
@@ -319,11 +333,24 @@ func (m *model) toggleCompletion() error {
 		setTodoStatus(target, todoStatusCompleted)
 		target.CompletedAt = todayDateString()
 		m.captureTodoArchiveContext(target)
+		m.recordCompletionEvent(*target)
 		m.status = successStyle.Render(fmt.Sprintf("Todo completed on %s.", target.CompletedAt))
 		return nil
 	default:
 		return fmt.Errorf("select a milestone, goal, or todo first")
 	}
+}
+
+func (m *model) recordCompletionEvent(item todo) {
+	if item.CompletedAt == "" {
+		return
+	}
+	for _, event := range m.data.CompletionEvents {
+		if event.TodoID == item.ID && event.Date == item.CompletedAt {
+			return
+		}
+	}
+	m.data.CompletionEvents = append(m.data.CompletionEvents, m.completionEventFor(item))
 }
 
 func (m *model) toggleInProgress() error {
@@ -526,7 +553,10 @@ func (m *model) applySidebarSelection() {
 	if m.sidebarIdx >= len(entries) {
 		m.sidebarIdx = len(entries) - 1
 	}
-	m.setScreen(entries[m.sidebarIdx].screen, false)
+	screen := entries[m.sidebarIdx].screen
+	if screen.kind != screenAnalytics {
+		m.setScreen(screen, false)
+	}
 }
 
 func (m *model) setScreen(screen screenState, preserveSelection bool) {
@@ -536,7 +566,6 @@ func (m *model) setScreen(screen screenState, preserveSelection bool) {
 		m.listIdx = 0
 	}
 	if previous != screen || !preserveSelection {
-		m.listScroll = 0
 		m.detailScroll = 0
 	}
 
